@@ -844,6 +844,13 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
   // 回到前台（微信切回/重新点链接带回旧页面）时主动唤醒通道；
   // 唤不醒就亮恢复按钮，等用户点一下（手势里重建才被 iOS 允许）。
   function recoverAudioOnForeground(){
+    // 回到前台顺手重新预热当前组（后台时浏览器可能已回收缓冲），
+    // 并把主播放器重新定位到当前词，回来点喇叭不用再等加载。
+    try{
+      if(document.visibilityState==='visible' && lastPreloadEntries && !wordAudioLegacyActive){
+        preloadClipsFor(lastPreloadEntries);
+      }
+    }catch(err){}
     if(!waCtx) return;
     if(waCtx.state==='running'){ hideAudioFix(); return; }
     if(waCtx.state==='closed'){
@@ -905,6 +912,8 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
     if(wordAudioBtn){ wordAudioBtn.classList.remove('playing'); wordAudioBtn.classList.remove('loading'); wordAudioBtn=null; }
     wordAudioFail=null;
     var cb=wordAudioDone; wordAudioDone=null; if(cb) cb();
+    // 播完顺手把主播放器定位到本组下一个词（回调若已开始播下一词则不抢）
+    if(lastClipReq && lastClipReq.clip) schedulePrepositionNext(lastClipReq.clip);
   }
   // 解码一章的合并音频并缓存；同一章同时多次请求只 fetch/decode 一次。
   function waDecode(ctx,ab){
@@ -1084,21 +1093,156 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
   // （每词约 20–35KB，一组 20 词约 0.6MB，最多同时下 3 个），点 🔊 时
   // 直接出声。复习/错词跨章也没关系，每个词都是独立小片段，不会互相顶掉。
   var warmClipEls={};
+  // ---- GitHub 版音频预加载/缓存（2026-12-30）----
+  // 音频在 muse.ai 跨域：fetch 切片被 CORS 拦截，Cache Storage 也帮不上忙
+  // （跨域音频是 Range 请求返回的 206 部分响应，cache.put 存不了 206；
+  //  opaque 响应又读不出字节、没法按词切片）。能用的是浏览器自己的 HTTP
+  // 缓存 + <audio> 预缓冲：提前用暂停状态的 <audio> seek 到每个词的位置，
+  // 浏览器会把该位置附近的字节取回来进 HTTP 缓存，真正点喇叭时主播放器
+  // seek 到同一位置大概率命中缓存、接近即时。同一词第二次点同理。
+  var lastPreloadEntries=null, lastPreloadClips=[];
+  var warmSegEls={}, warmSegOrder=[], warmSegQueue=[], warmSegActive=0;
+  var prepositionedKey=null, prepositionToken=0;
+  function audioSaveData(){
+    try{
+      var c=navigator.connection;
+      return !!(c && (c.saveData || /(^|-)2g$/.test(c.effectiveType||'')));
+    }catch(err){ return false; }
+  }
+  function clipBuffered(el,clip){
+    try{
+      var b=el.buffered; if(!b) return false;
+      for(var i=0;i<b.length;i++){
+        if(b.start(i)<=clip.start+0.05 && b.end(i)>=clip.start+clip.dur) return true;
+      }
+    }catch(err){}
+    return false;
+  }
+  function trimWarmSegEls(keep){
+    while(warmSegOrder.length>keep){
+      var old=warmSegOrder.shift(), el=warmSegEls[old];
+      delete warmSegEls[old];
+      if(el){ try{ el.pause(); el.removeAttribute('src'); el.load(); }catch(err){} }
+    }
+  }
+  // 预缓冲一个词的片段：暂停的 <audio> seek 到词的位置，触发浏览器取回
+  // 该位置附近的字节进 HTTP 缓存。不出声、不占播放通道。
+  function warmClipSegment(clip,done){
+    var key=clipKey(clip);
+    if(warmSegEls[key]){ done(); return; }
+    var el=null, finished=false;
+    function finish(){
+      if(finished) return; finished=true;
+      done();
+    }
+    try{
+      el=new Audio(); el.preload='auto'; el.muted=true;
+      warmSegEls[key]=el; warmSegOrder.push(key); trimWarmSegEls(16);
+      var seeked=false;
+      function doSeek(){
+        if(seeked) return; seeked=true;
+        try{ el.currentTime=Math.max(0,clip.start-0.03); }catch(err){}
+        // seek 后等 canplay（该位置已缓冲到可播）或超时，都算预热完，
+        // 元素保留在池里，字节留在 HTTP 缓存里。
+        var t=setTimeout(finish,4000);
+        el.addEventListener('canplay',function(){ clearTimeout(t); finish(); });
+        el.addEventListener('error',function(){ clearTimeout(t); finish(); });
+      }
+      if(el.readyState>=1) doSeek();
+      else{
+        el.addEventListener('loadedmetadata',doSeek);
+        setTimeout(function(){ if(el.readyState>=1) doSeek(); else finish(); },6000);
+      }
+      el.src=clip.src;
+      try{ el.load(); }catch(err){}
+    }catch(err){ finish(); }
+  }
+  function pumpWarmSegQueue(){
+    while(warmSegActive<2 && warmSegQueue.length){
+      var clip=warmSegQueue.shift();
+      if(warmSegEls[clipKey(clip)]) continue;
+      warmSegActive++;
+      (function(c){
+        warmClipSegment(c,function(){ warmSegActive--; pumpWarmSegQueue(); });
+      })(clip);
+    }
+  }
+  // 把主播放器提前定位到某个词（暂停状态 seek 好）：用户点喇叭时只需 play()，
+  // 不再等 seek。播放中绝不抢定位，避免跳词。
+  function prepositionWordAudio(clip){
+    if(!clip || wordAudioLegacyActive) return;
+    var key=clipKey(clip);
+    if(prepositionedKey===key) return;
+    prepositionedKey=key;
+    var token=++prepositionToken;
+    try{
+      var el=ensureWordAudioEl();
+      function doSeek(){
+        if(token!==prepositionToken || wordAudioLegacyActive) return;
+        try{ el.pause(); el.currentTime=Math.max(0,clip.start-0.03); }catch(err){}
+      }
+      if(el.getAttribute('src')!==clip.src){
+        el.src=clip.src;
+        try{ el.load(); }catch(err){}
+      }
+      if(el.readyState>=1) doSeek();
+      else{
+        var onMeta=function(){
+          el.removeEventListener('loadedmetadata',onMeta);
+          doSeek();
+        };
+        el.addEventListener('loadedmetadata',onMeta);
+        setTimeout(function(){ el.removeEventListener('loadedmetadata',onMeta); },8000);
+      }
+    }catch(err){}
+  }
+  // 一个词播完后，提前把主播放器定位到本组下一个词，下一次点按直接出声。
+  function schedulePrepositionNext(finishedClip){
+    setTimeout(function(){
+      if(wordAudioLegacyActive || !lastPreloadClips.length) return;
+      var idx=-1;
+      if(finishedClip){
+        var fk=clipKey(finishedClip);
+        for(var i=0;i<lastPreloadClips.length;i++){
+          if(clipKey(lastPreloadClips[i])===fk){ idx=i; break; }
+        }
+      }
+      var next=lastPreloadClips[idx+1] || lastPreloadClips[0];
+      if(next) prepositionWordAudio(next);
+    },60);
+  }
   function preloadClipsFor(entries){
-    // GitHub 版：音频在 muse.ai 跨域，fetch 切片会被 CORS 拦截，
-    // 预加载只用 <audio> 预热章节文件元数据（不走 fetch），点词时 seek 更快。
+    // GitHub 版：音频在 muse.ai 跨域，fetch 切片会被 CORS 拦截。
+    // 预加载三件事：①章节文件元数据预热（最多 4 个文件）；
+    // ②本组前 8 个词的片段逐个预缓冲进 HTTP 缓存（并发 2，省流量模式跳过）；
+    // ③主播放器预定位到本组第一个词，点喇叭直接 play。
     if(!entries || !entries.length) return;
     if(document.visibilityState==='hidden') return;
+    lastPreloadEntries=entries;
+    var clips=[], seenKey={};
+    for(var i=0;i<entries.length && clips.length<24;i++){
+      var c=anyClipFor(entries[i]);
+      if(!c || seenKey[clipKey(c)]) continue;
+      seenKey[clipKey(c)]=true; clips.push(c);
+    }
+    lastPreloadClips=clips;
     var seen={}, warmed=0;
-    for(var i=0;i<entries.length && warmed<4;i++){
-      var clip=anyClipFor(entries[i]);
-      if(!clip || seen[clip.src] || warmClipEls[clip.src]) continue;
+    for(var j=0;j<clips.length && warmed<4;j++){
+      var clip=clips[j];
+      if(seen[clip.src] || warmClipEls[clip.src]) continue;
       seen[clip.src]=true; warmed++;
       try{
         var el=new Audio(); el.preload='metadata'; el.src=clip.src;
         warmClipEls[clip.src]=el;
       }catch(err){}
     }
+    if(!audioSaveData()){
+      for(var k=0;k<clips.length && k<8;k++){
+        if(!warmSegEls[clipKey(clips[k])]) warmSegQueue.push(clips[k]);
+      }
+      pumpWarmSegQueue();
+    }
+    if(clips.length) prepositionWordAudio(clips[0]);
   }
   function pumpPreload(){
     while(preloadActive<3 && preloadQueue.length){
@@ -1217,6 +1361,12 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
     }
     function seekThenPlay(){
       if(gen!==wordAudioGen) return;
+      // 快路径：主播放器已被预定位到这个词且片段已缓冲，点按直接出声，
+      // 不再等 seeked（旧代码每次都要等 seeked 或 600ms 超时）。
+      if(el.readyState>=3 && Math.abs(el.currentTime-(clip.start-0.03))<0.08 && clipBuffered(el,clip)){
+        startPlay();
+        return;
+      }
       var seekDone=false;
       function onSeeked(){
         el.removeEventListener('seeked',onSeeked);
@@ -1225,11 +1375,12 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
       }
       el.addEventListener('seeked',onSeeked);
       try{ el.currentTime=Math.max(0,clip.start-0.03); }catch(err){}
-      // 已缓冲到该位置时 seeked 可能很快/不触发；600ms 后还没播就直接播
+      // 片段已在缓存里时 seek 是本地的，250ms 没等到 seeked 就直接播；
+      // 没缓冲时给足 600ms 等网络定位，避免播出上一个词。
       setTimeout(function(){
         el.removeEventListener('seeked',onSeeked);
         if(!seekDone){ seekDone=true; startPlay(); }
-      },600);
+      },clipBuffered(el,clip)?250:600);
     }
     if(el.getAttribute('src')!==clip.src){
       el.src=clip.src;
