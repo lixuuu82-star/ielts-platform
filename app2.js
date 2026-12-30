@@ -1083,20 +1083,22 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
   // 进入一组学单词/一关闯关/一组听写时，提前把这组词的片段下好解码好
   // （每词约 20–35KB，一组 20 词约 0.6MB，最多同时下 3 个），点 🔊 时
   // 直接出声。复习/错词跨章也没关系，每个词都是独立小片段，不会互相顶掉。
+  var warmClipEls={};
   function preloadClipsFor(entries){
+    // GitHub 版：音频在 muse.ai 跨域，fetch 切片会被 CORS 拦截，
+    // 预加载只用 <audio> 预热章节文件元数据（不走 fetch），点词时 seek 更快。
     if(!entries || !entries.length) return;
     if(document.visibilityState==='hidden') return;
-    var ctx=waGetCtx(); if(!ctx) return;
-    var seen={}, added=0;
-    for(var i=0;i<entries.length && added<24;i++){
+    var seen={}, warmed=0;
+    for(var i=0;i<entries.length && warmed<4;i++){
       var clip=anyClipFor(entries[i]);
-      if(!clip) continue;
-      var key=clipKey(clip);
-      if(seen[key] || clipIsCached(clip) || clipPending[key]) continue;
-      seen[key]=true; added++;
-      preloadQueue.push(clip);
+      if(!clip || seen[clip.src] || warmClipEls[clip.src]) continue;
+      seen[clip.src]=true; warmed++;
+      try{
+        var el=new Audio(); el.preload='metadata'; el.src=clip.src;
+        warmClipEls[clip.src]=el;
+      }catch(err){}
     }
-    pumpPreload();
   }
   function pumpPreload(){
     while(preloadActive<3 && preloadQueue.length){
@@ -1182,6 +1184,10 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
     return el;
   }
   function playWordClipLegacy(clip,rate,btn,onDone){
+    // GitHub 版主路径：<audio> 元素跨域加载远程合并 mp3，seek 到词的偏移播放。
+    // <audio> 不受 CORS 限制（浏览器自己发 Range 请求取需要的部分），
+    // 绕开 fetch+decodeAudioData 的跨域拦截。等 seeked 再 play，避免 iOS
+    // seek 异步导致先播出上一个词；seeked 不来时超时兜底直接播。
     var el=ensureWordAudioEl();
     wordAudioLegacyActive=true;
     waStopSource();
@@ -1191,30 +1197,61 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
     var gen=wordAudioGen;
     wordAudioDone=onDone||null;
     wordAudioEnd=clip.start+clip.dur;
-    el.playbackRate=rate||1;
+    var prate=(rate&&rate<0.85)?0.7:1;
     wordAudioFail=function(){ clipFallbackTTS(clip,rate,btn,onDone,gen); };
-    function begin(){
-      if(gen!==wordAudioGen) return; // 已被停掉或换成下一词
-      try{ el.currentTime=clip.start; }catch(err){}
-      if(btn){ wordAudioBtn=btn; btn.classList.add('playing'); btn.classList.remove('loading'); }
-      var pr=el.play(); if(pr && pr.catch) pr.catch(function(){ clipFallbackTTS(clip,rate,btn,onDone,gen); });
-      var waitMs=Math.max(80, ((clip.start+clip.dur)-el.currentTime)/(rate||1)*1000+80);
+    if(btn){ wordAudioBtn=btn; btn.classList.add('playing'); btn.classList.add('loading'); }
+    var started=false;
+    function startPlay(){
+      if(started || gen!==wordAudioGen) return;
+      started=true;
+      if(btn) btn.classList.remove('loading');
+      try{ el.playbackRate=prate; }catch(err){}
+      var pr=el.play();
+      if(pr && pr.catch) pr.catch(function(){ if(gen===wordAudioGen) clipFallbackTTS(clip,rate,btn,onDone,gen); });
+      // 段尾停：timeupdate 兜底 + 按词时长/倍速的定时器（主停）
       wordAudioStopTimer=setTimeout(function(){
         if(gen!==wordAudioGen) return;
-        // 到点还没真正开始播（被拦/加载失败）：换设备朗读，不静默结束。
-        if(el.paused && el.currentTime<=clip.start+0.01) clipFallbackTTS(clip,rate,btn,onDone,gen);
+        if(el.paused && Math.abs(el.currentTime-clip.start)>0.05 && el.currentTime<clip.start) clipFallbackTTS(clip,rate,btn,onDone,gen);
         else finishWordAudio(gen);
-      }, waitMs);
+      }, clip.dur/prate*1000+350);
+    }
+    function seekThenPlay(){
+      if(gen!==wordAudioGen) return;
+      var seekDone=false;
+      function onSeeked(){
+        el.removeEventListener('seeked',onSeeked);
+        if(seekDone) return; seekDone=true;
+        startPlay();
+      }
+      el.addEventListener('seeked',onSeeked);
+      try{ el.currentTime=Math.max(0,clip.start-0.03); }catch(err){}
+      // 已缓冲到该位置时 seeked 可能很快/不触发；600ms 后还没播就直接播
+      setTimeout(function(){
+        el.removeEventListener('seeked',onSeeked);
+        if(!seekDone){ seekDone=true; startPlay(); }
+      },600);
     }
     if(el.getAttribute('src')!==clip.src){
       el.src=clip.src;
-      if(el.readyState>=1){ begin(); }
-      else{
-        var onMeta=function(){ el.removeEventListener('loadedmetadata',onMeta); begin(); };
-        el.addEventListener('loadedmetadata',onMeta);
-      }
-    } else {
-      begin();
+      try{ el.load(); }catch(err){}
+    }
+    if(el.readyState>=1){ seekThenPlay(); }
+    else{
+      var metaDone=false;
+      var onMeta=function(){
+        el.removeEventListener('loadedmetadata',onMeta);
+        if(metaDone) return; metaDone=true;
+        seekThenPlay();
+      };
+      el.addEventListener('loadedmetadata',onMeta);
+      setTimeout(function(){
+        el.removeEventListener('loadedmetadata',onMeta);
+        if(!metaDone && gen===wordAudioGen){
+          metaDone=true;
+          if(el.readyState>=1) seekThenPlay();
+          else clipFallbackTTS(clip,rate,btn,onDone,gen); // 8 秒拿不到元数据：设备朗读兜底，不静默
+        }
+      },8000);
     }
     return el;
   }
@@ -1224,8 +1261,8 @@ var VOCAB_CHAPTERS=[["3.2",0,349],["3.3-1",349,109],["3.3-2",458,134],["3.3-3",5
     var called=false;
     var doneOnce=function(){ if(called) return; called=true; if(onDone) onDone(); };
     lastClipReq={clip:clip,rate:rate,btn:btn,onDone:doneOnce};
-    var ctx=waGetCtx();
-    if(ctx){ playWordClipWA(ctx,clip,rate,btn,doneOnce); return; }
+    // GitHub 版页面与音频不同域，fetch 切片必被 CORS 拦截且要等两次失败
+    // 才回落，表现为点了没声音。直接走 <audio> seek 路径（不受 CORS 限制）。
     playWordClipLegacy(clip,rate,btn,doneOnce);
   }
   // 听写里放当前词的发音：3.2 章、3.3-1 至 3.3-9 章、第 4 章（4.2 / 4.3-1..3 / 4.4）或第 5 章（5.2 / 5.3-1..12）或第 8 章（8.2 / 8.3-1..5 / 8.4-1..3 / 8.5 / 8.6-1..3 / 8.7-1..3 / 8.8）或第 11 章（11.1 / 11.2 / 11.3 / 11.4）且有核验过真人切片的放录音（慢速用 0.7 倍速放），其余走标注的英式 TTS 片段。
